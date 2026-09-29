@@ -2,12 +2,13 @@
 
 A personal Python prototype for scoring karaoke performances out of 100. A performance is recorded from a live microphone while a backing track plays. The prototype retains the user's recording and lyrics; its source song is currently an MP3 obtained for personal experimentation only.
 
-The score has two components:
+The score has three components:
 
 1. **Melody accuracy:** whether the sung pitch follows the original vocal melody and remains stable.
 2. **Lyric accuracy:** whether the expected lyrics are sung rather than merely hummed.
+3. **Tempo accuracy:** whether vocal phrases and notes begin at the intended moments in the song.
 
-The intended output is a single number. Internally, the two components and their diagnostic data should remain separate until their scoring behavior is validated. The weighting that produces the final 100-point score is deliberately not selected yet.
+The intended output is a single number. Internally, the components and their diagnostic data should remain separate until their scoring behavior is validated. The weighting that produces the final 100-point score is deliberately not selected yet.
 
 ## Current sample material
 
@@ -74,6 +75,8 @@ Start by comparing these alternatives on the sample files:
 | [`parselmouth`](https://parselmouth.readthedocs.io/) | Python access to Praat pitch analysis; useful independent baseline. |
 | [`mir_eval`](https://craffel.github.io/mir_eval/) | Standard MIR-oriented melody evaluation utilities. |
 
+Start with a conservative vocal F0 range (for example, `C2`–`C6`) and inspect the results. Explore dynamically adjusted `pyin` minimum and maximum frequencies later: the range may need to accommodate the reference melody plus an allowed octave-up/down performance while remaining narrow enough to reduce octave-tracking errors. This is an experiment to validate, not a fixed setting.
+
 The desired representation is a small, versioned data artifact rather than another audio file. For every analysis frame, retain at least:
 
 ```text
@@ -124,7 +127,23 @@ analysis/
 
 Generated stems, recordings, and analysis results can be large and may contain personal/copyrighted material. Keep them ignored or store them outside the repository. The current `.gitignore` already ignores common audio formats.
 
-## Lyric accuracy: second milestone
+## Tempo accuracy: third milestone
+
+Tempo accuracy is distinct from melody accuracy. A singer can sing the right pitches but start notes early or late; conversely, a singer can be on time but out of tune. For this project, tempo should initially mean **timing against the expected vocal melody**, not merely whether the performer matches the backing track's generic beat.
+
+### Proposed measurement plan
+
+1. Apply only the coarse, constant recording-start offset established from the shared backing track. This corrects microphone/playback delay; it must not erase performance timing differences.
+2. Work one lyric line at a time and create reference vocal-onset events: the starts of notes, syllables, or voiced regions in the original vocal. Create equivalent singer-onset events.
+3. Match each singer onset to a nearby expected onset within a limited time window, retaining unmatched events as missed or extra starts.
+4. Inspect median absolute onset offset, early/late bias, onset-offset spread, percentage within a chosen tolerance, and missed/extra onset counts. Note-duration differences can be explored as a later metric.
+5. Validate the measures using intentionally early, late, rushed, and delayed recordings before mapping them to points.
+
+[`librosa.onset.onset_strength`](https://librosa.org/doc/latest/generated/librosa.onset.onset_strength.html) and [`librosa.onset.onset_detect`](https://librosa.org/doc/latest/generated/librosa.onset.onset_detect.html) are useful first tools. Onsets from a separated vocal stem can be noisy, especially for soft vocal attacks, so inspect them alongside the waveform, spectrogram, pitch contour, and known lyric-line boundaries. `librosa` beat tracking can provide backing-track context, but vocal onset timing is the primary reference for this score.
+
+Do not use unconstrained DTW to calculate tempo accuracy: its purpose is to warp time, so it can turn an early/late performance into an apparently aligned one. If constrained DTW is used to support melody comparison, retain the original timestamps and calculate tempo measures before or independently of that warping.
+
+## Lyric accuracy: fourth milestone
 
 Lyrics are not quite a simple speech-to-text problem: sung vowels are extended, pronunciations are stylized, and accompaniment leaks into the microphone. Since the expected song is known, compare recognized/aligned words with the expected lyric line, retaining the word alignment and not only a final percentage.
 
@@ -140,12 +159,12 @@ A hum should result in weak/no recognized word alignment and therefore a low lyr
 
 ## Validation and future scoring
 
-Collect short examples deliberately representing: accurate singing, flat/sharp singing, a stable octave-down performance, octave switching, humming, wrong lyrics, silence, and varying recording conditions. For each, retain the stem quality, alignment, pitch plot, raw melody measures, transcript/alignment, and a human judgment of the two components.
+Collect short examples deliberately representing: accurate singing, flat/sharp singing, a stable octave-down performance, octave switching, on-time and deliberately early/late phrases, humming, wrong lyrics, silence, and varying recording conditions. For each, retain the stem quality, alignment, pitch plot, raw melody measures, onset timing measures, transcript/alignment, and a human judgment of all three components.
 
 Only after this set exists should the project decide:
 
-- how melody and lyric components are weighted into 100 points;
-- thresholds and penalties for missed notes, timing, and unvoiced sections;
+- how melody, lyric, and tempo components are weighted into 100 points;
+- thresholds and penalties for missed notes, early/late timing, and unvoiced sections;
 - whether line-score variance affects the total and how;
 - real-time versus after-recording processing;
 - a package manager, UI/audio library, model versions, and data storage format.
