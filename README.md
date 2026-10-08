@@ -1,172 +1,112 @@
 # Score-e-oke
 
-A personal Python prototype for scoring karaoke performances out of 100. A performance is recorded from a live microphone while a backing track plays. The prototype retains the user's recording and lyrics; its source song is currently an MP3 obtained for personal experimentation only.
+A personal Python prototype for scoring karaoke performances out of 100. A singer performs with a backing track; the prototype compares the recording against a prepared reference song.
 
-The score has three components:
+The final score will combine three independently evaluated components:
 
-1. **Melody accuracy:** whether the sung pitch follows the original vocal melody and remains stable.
-2. **Lyric accuracy:** whether the expected lyrics are sung rather than merely hummed.
-3. **Tempo accuracy:** whether vocal phrases and notes begin at the intended moments in the song.
+1. **Melody accuracy** — whether the sung pitch follows the reference melody.
+2. **Tempo accuracy** — whether vocal events occur at the intended time.
+3. **Lyric accuracy** — whether the expected words are sung rather than only hummed.
 
-The intended output is a single number. Internally, the components and their diagnostic data should remain separate until their scoring behavior is validated. The weighting that produces the final 100-point score is deliberately not selected yet.
+The component weights and final `/100` formula are intentionally undecided.
 
-## Current sample material
+## Project data
 
-The repository currently contains:
+Audio inputs, generated vocal stems, MIDI exports, and recordings are local experiment data and are ignored by Git. Keep input audio under a local data directory (the current prototype uses `mp3_files/`), and generate separated stems locally with Demucs.
 
-- `Y2Mate.is - Laufey - From The Start Official Music Video.mp3`: the full original-song mix, used as the reference source.
-- `Sample singalong.m4a`: a performance recording containing the user's voice and the backing track.
+`line_boundaries.csv` contains reference-song lyric-line start/end times. These boundaries are useful for plots, debugging, lyric work, and tempo work; they are not the intended basis for melody-consistency buckets.
 
-Both are *mixed* recordings. Neither file directly provides a clean vocal melody, so the immediate problem is vocal isolation followed by pitch extraction. The original-song vocal, not the instrumental backing, is the melody reference.
+Use only audio and lyrics you are permitted to use. Personal prototype use does not grant distribution or product rights.
 
-> The source recording and lyrics are copyrighted material. Keeping this strictly personal is different from having the rights to distribute it, build a product around it, or publish derived assets. A future product needs licensed music/lyrics or user-provided/licensed reference material.
+## Milestone 1 — Melody scorer
 
-## Decisions already made
+Build and validate an offline melody scorer before creating live input, a UI, or a final score.
 
-| Topic | Direction |
-| --- | --- |
-| Input | Live microphone plus backing track; retain a record of the full song. |
-| Reference goal | An isolated original vocal or a pitch contour derived from it. |
-| Granularity | Calculate internal results by lyric line; use their variation when producing the total. |
-| User feedback | Final number only. |
-| Tolerance | Accept a consistent one-octave-up or one-octave-down performance so singers can use a comfortable range. |
-| Stored data | User singing and lyrics. |
-
-## Recommended first milestone: melody only
-
-Do not begin with live scoring or a final `/100` formula. First prove that the two existing files produce a credible **offline melody comparison** for a few vocal lines. The output of that milestone should be an inspectable chart and raw data, not a user-facing score.
-
-### 1. Create isolated-vocal candidates
-
-Run source separation on **each** recording, saving the resulting stems outside Git. [`Demucs`](https://github.com/facebookresearch/demucs) is the first library/tool to evaluate; its `htdemucs` model produces a `vocals` stem and accompaniment stems. [`Spleeter`](https://github.com/deezer/spleeter) is a useful comparison point, but not necessarily a required dependency.
-
-Expected artifacts:
+### Methodology
 
 ```text
-reference mix       -> reference vocals + reference accompaniment
-singalong mix       -> singer-vocals candidate + accompaniment/leakage
+reference mix + singer recording
+→ separate vocal candidates
+→ align singer and reference timelines
+→ estimate F0 for both vocal signals
+→ retain confident voiced frames
+→ convert F0 to fractional MIDI notes
+→ apply one allowed octave adjustment
+→ compare aligned pitch frames in cents/semitones
+→ inspect and validate melody metrics
 ```
 
-Listen to both vocal stems before trusting any analysis. Separation mistakes—instrumental notes in a vocal stem, reverb, or a missing quiet vocal—become false pitch measurements.
+1. **Create vocal candidates.** Use [Demucs](https://github.com/facebookresearch/demucs) to obtain vocal stems from the reference and singer recordings. Listen to the stems: backing-track leakage, reverb, or missing vocals will produce incorrect pitch estimates.
+2. **Align recording starts.** The shared backing track can provide a coarse constant delay. Compare normalized [`librosa.onset.onset_strength`](https://librosa.org/doc/latest/generated/librosa.onset.onset_strength.html) envelopes with `scipy.signal.correlate`, then shift the singer timestamps into the reference-song timeline. This corrects recording/playback delay; it must not silently correct the singer's tempo.
+3. **Estimate F0.** Run [`librosa.pyin`](https://librosa.org/doc/latest/generated/librosa.pyin.html) on both vocal candidates with the same analysis settings. Start with a vocal range such as `C2`–`C6`, then investigate dynamically adjusted bounds that still cover the permitted octave range without inviting octave-tracking errors. [`torchcrepe`](https://github.com/maxrmorrison/torchcrepe) and [`parselmouth`](https://parselmouth.readthedocs.io/) are useful comparison baselines.
+4. **Filter pitch frames.** Retain frames only when F0 is finite, pYIN marks them voiced, and `voiced_prob` meets an experimentally chosen threshold. Silence, breaths, and consonants do not have a reliable pitch and should not be converted into pitch errors.
+5. **Represent pitch musically.** Preserve F0 in Hz for diagnostics, but compare the fractional MIDI-note values derived from it:
 
-Because the singalong contains the same backing track, a later experiment can also align the two mixes and subtract a gain-adjusted backing signal before pitch extraction. It can yield a cleaner singer signal than generic separation, but codec delay, room acoustics, playback volume, and microphone capture make subtraction fragile. Treat it as an experiment after the Demucs baseline works.
+   ```text
+   midi_note = 69 + 12 * log2(f0_hz / 440)
+   cents_error = 100 * (singer_midi - reference_midi)
+   ```
 
-### 2. Align the performance to the reference song
+6. **Match corresponding frames.** Work in matching time ranges and pair a singer frame with the closest reference frame only inside a strict time window. Do not choose a frame because it has a similar pitch; repeated notes elsewhere in the song would then be incorrectly matched. Constrained DTW is a future experiment for phrase-duration variation, but unrestricted DTW must not hide tempo mistakes.
 
-The singer will start at a different time and may drift. Find a coarse global offset using the backing/accompaniment content, then refine at lyric-line boundaries. For the first test, manually specifying the start/end time of three matching lines is entirely acceptable and is easier to debug than automatic alignment.
+### Current octave policy
 
-Only then compare matching reference and singer time ranges. Avoid unconstrained dynamic time warping (DTW) initially: it can make poor timing appear accurate. If timing tolerance is later desired, evaluate constrained DTW and preserve a timing penalty.
+Apply **one fixed octave adjustment for the complete performance**, not an adjustment based on the first observed note and not a per-frame adjustment.
 
-Useful tools to investigate:
-
-- [`librosa`](https://librosa.org/): loading, resampling, chroma/onset features, cross-correlation helpers, constrained DTW, and plots.
-- [`numpy`](https://numpy.org/) / [`scipy`](https://scipy.org/): offset estimation and numerical work.
-
-### 3. Extract a pitch contour from each vocal candidate
-
-Pitch extraction estimates fundamental frequency (F0) at regular time intervals, typically every 5–20 ms. Run the same extractor/settings on the reference-vocal and singer-vocal stems.
-
-Start by comparing these alternatives on the sample files:
-
-| Library | Why explore it |
-| --- | --- |
-| [`torchcrepe`](https://github.com/maxrmorrison/torchcrepe) | Neural CREPE F0 tracker; a strong first candidate for singing. |
-| [`librosa.pyin`](https://librosa.org/doc/latest/generated/librosa.pyin.html) | Classical, confidence-aware baseline that is easy to plot alongside CREPE. |
-| [`parselmouth`](https://parselmouth.readthedocs.io/) | Python access to Praat pitch analysis; useful independent baseline. |
-| [`mir_eval`](https://craffel.github.io/mir_eval/) | Standard MIR-oriented melody evaluation utilities. |
-
-Start with a conservative vocal F0 range (for example, `C2`–`C6`) and inspect the results. Explore dynamically adjusted `pyin` minimum and maximum frequencies later: the range may need to accommodate the reference melody plus an allowed octave-up/down performance while remaining narrow enough to reduce octave-tracking errors. This is an experiment to validate, not a fixed setting.
-
-The desired representation is a small, versioned data artifact rather than another audio file. For every analysis frame, retain at least:
+Test only these candidates:
 
 ```text
-time_seconds, f0_hz, voiced, confidence, source
+-12 semitones, 0 semitones, +12 semitones
 ```
 
-`source` identifies `reference` or `singer`. CSV is convenient for inspection; NumPy/Parquet can later be chosen for efficient storage. Keep unvoiced frames as unvoiced—do not convert silence/consonants to a made-up pitch.
+For each candidate, calculate a robust pitch-error measure across all matched frames. Select the candidate with the smallest result, record it, and use it for the entire melody comparison. This accepts a consistently octave-down or octave-up singer while still penalizing a performer who jumps octaves throughout the song.
 
-Convert F0 to a logarithmic musical scale for comparison:
+Key/transposition tolerance is not part of the current policy. A constant shift such as two semitones is a future decision and must not be conflated with octave tolerance.
 
-```text
-midi_note = 69 + 12 * log2(f0_hz / 440)
-cents_error = 100 * (singer_midi_note - reference_midi_note)
-```
+### Melody measures to validate
 
-A plot of time against MIDI note (or cents), with the two contours overlaid, is the key early validation artifact. Inspect it before creating any score.
+The scorer should retain raw measurements and plots before any mapping to points.
 
-### 4. Apply the octave policy explicitly
+- **Overall pitch/register:** use the median signed pitch difference to describe the singer's overall pitch bias after the selected octave adjustment.
+- **Overall accuracy:** inspect median absolute pitch error in cents, mean absolute error, and the percentage of frames within chosen cent tolerances.
+- **Consistency:** calculate pitch-error standard deviation **bucketed by the expected reference key/note over the full song**. For example, collect every frame whose reference pitch belongs to a particular rounded MIDI note, then measure the spread of the singer's pitch error in that bucket. Do not define these consistency buckets from lyric lines.
+- **Coverage:** measure how often the reference expects a confident voiced pitch but the singer provides no credible pitch.
 
-Octave acceptance should not mean accepting arbitrary pitch errors. For each line (or, preferably, each whole performance), test the allowed fixed offsets `-12`, `0`, and `+12` semitones and choose the one with the lowest robust pitch error across confident, overlapping voiced frames. Record the chosen offset. A performer who stays an octave down can therefore score highly; a performer who alternates octaves will still have a large error.
+A signed mean alone is not an accuracy score: sharp and flat errors can cancel. Robust absolute-error measures and per-note variability are both needed.
 
-This is a proposed policy to validate on recordings, not a finalized scoring rule. Key/transposition tolerance is out of scope for the first milestone.
+### Useful inspection artifacts
 
-### 5. Evaluate melody measures before mapping them to points
+- overlay of reference and aligned singer fractional-MIDI contours;
+- pitch error against reference-song time, coloured by lyric line for debugging;
+- voiced probability and F0 plots alongside the vocal audio;
+- selected octave adjustment and raw per-note consistency buckets.
 
-For matching, confident, voiced frames after octave adjustment, calculate and inspect:
+MIDI exports are useful for hearing and visually inspecting an estimated melody in a DAW. They require smoothing and note segmentation, so they are not the source data for scoring; use raw fractional pYIN pitch values for comparisons.
 
-- median absolute pitch error in cents (robust central accuracy);
-- percentage of frames within 50 cents and within 100 cents;
-- signed median error (consistent sharpness/flatness);
-- pitch-error spread (consistency);
-- voiced coverage (whether melody was actually sung).
+## Milestone 2 — Tempo accuracy
 
-Mean and standard deviation can be included as diagnostics, but they are not sufficient by themselves: brief tracking failures and octave errors distort them heavily. Use the sample performance to decide whether the contour visually and musically agrees with intuition before proposing a conversion to points.
+Tempo accuracy is separate from tuning. A singer may sing the correct pitch late, or an incorrect pitch exactly on time.
 
-### Suggested artifact layout (not yet an implementation decision)
+1. Apply only the coarse recording-start offset from Milestone 1.
+2. Identify expected vocal onsets (note, syllable, or voiced-region starts) in the reference and comparable events in the singer recording.
+3. Match nearby events within a limited window; retain missed and extra events.
+4. Evaluate onset offset, early/late bias, onset-offset spread, tolerance coverage, and eventually note-duration differences.
 
-```text
-local_data/                 # ignored recordings and generated stems
-  reference/
-  performance/
-analysis/
-  reference_pitch.csv
-  singer_pitch.csv
-  line_boundaries.csv
-  comparison_plots/
-```
+[`librosa.onset.onset_detect`](https://librosa.org/doc/latest/generated/librosa.onset.onset_detect.html) is a starting point. Vocal onsets in separated stems can be noisy, so validate them against spectrograms and the timestamped lyric lines. Do not use unconstrained DTW for tempo scoring because time warping removes the timing errors this component is intended to measure.
 
-Generated stems, recordings, and analysis results can be large and may contain personal/copyrighted material. Keep them ignored or store them outside the repository. The current `.gitignore` already ignores common audio formats.
+## Milestone 3 — Lyric accuracy
 
-## Tempo accuracy: third milestone
+Singing recognition is harder than ordinary speech-to-text: vowels are sustained, pronunciation is stylized, and accompaniment may leak into the microphone.
 
-Tempo accuracy is distinct from melody accuracy. A singer can sing the right pitches but start notes early or late; conversely, a singer can be on time but out of tune. For this project, tempo should initially mean **timing against the expected vocal melody**, not merely whether the performer matches the backing track's generic beat.
+1. Prepare expected lyrics using the reference line boundaries.
+2. Test local transcription with [faster-whisper](https://github.com/SYSTRAN/faster-whisper) or [Whisper](https://github.com/openai/whisper).
+3. Evaluate word timing/alignment with [WhisperX](https://github.com/m-bain/whisperX) and forced alignment with [Montreal Forced Aligner](https://montreal-forced-aligner.readthedocs.io/).
+4. Normalize expected and recognized text consistently, then inspect word errors with [jiwer](https://jitsi.github.io/jiwer/).
 
-### Proposed measurement plan
+A melody hummed without lyrics may receive a strong melody result but should receive a weak lyric result.
 
-1. Apply only the coarse, constant recording-start offset established from the shared backing track. This corrects microphone/playback delay; it must not erase performance timing differences.
-2. Work one lyric line at a time and create reference vocal-onset events: the starts of notes, syllables, or voiced regions in the original vocal. Create equivalent singer-onset events.
-3. Match each singer onset to a nearby expected onset within a limited time window, retaining unmatched events as missed or extra starts.
-4. Inspect median absolute onset offset, early/late bias, onset-offset spread, percentage within a chosen tolerance, and missed/extra onset counts. Note-duration differences can be explored as a later metric.
-5. Validate the measures using intentionally early, late, rushed, and delayed recordings before mapping them to points.
+## Validation before final scoring
 
-[`librosa.onset.onset_strength`](https://librosa.org/doc/latest/generated/librosa.onset.onset_strength.html) and [`librosa.onset.onset_detect`](https://librosa.org/doc/latest/generated/librosa.onset.onset_detect.html) are useful first tools. Onsets from a separated vocal stem can be noisy, especially for soft vocal attacks, so inspect them alongside the waveform, spectrogram, pitch contour, and known lyric-line boundaries. `librosa` beat tracking can provide backing-track context, but vocal onset timing is the primary reference for this score.
+Collect examples of accurate singing, sharp/flat singing, stable octave shifts, octave changes, early/late phrases, humming, wrong lyrics, silence, and varied recording conditions. Compare raw metrics with human judgments of melody, tempo, and lyrics separately.
 
-Do not use unconstrained DTW to calculate tempo accuracy: its purpose is to warp time, so it can turn an early/late performance into an apparently aligned one. If constrained DTW is used to support melody comparison, retain the original timestamps and calculate tempo measures before or independently of that warping.
-
-## Lyric accuracy: fourth milestone
-
-Lyrics are not quite a simple speech-to-text problem: sung vowels are extended, pronunciations are stylized, and accompaniment leaks into the microphone. Since the expected song is known, compare recognized/aligned words with the expected lyric line, retaining the word alignment and not only a final percentage.
-
-Recommended experiments:
-
-1. Prepare the expected lyrics, divided into the same timestamped lines used for melody.
-2. Transcribe the separated singer-vocal candidate with [`faster-whisper`](https://github.com/SYSTRAN/faster-whisper) or [`openai-whisper`](https://github.com/openai/whisper).
-3. Test word timestamps/alignment with [`whisperX`](https://github.com/m-bain/whisperX) and, separately, forced alignment through [`Montreal Forced Aligner`](https://montreal-forced-aligner.readthedocs.io/).
-4. Normalize both texts consistently, then use [`jiwer`](https://jitsi.github.io/jiwer/) to inspect word error rate and substitutions/deletions/insertions per line.
-5. If spelling-level WER is too harsh for singing, investigate phoneme-level comparison with [`phonemizer`](https://bootphon.github.io/phonemizer/). This is a later policy decision, not an automatic improvement.
-
-A hum should result in weak/no recognized word alignment and therefore a low lyric component, even if its melody is good.
-
-## Validation and future scoring
-
-Collect short examples deliberately representing: accurate singing, flat/sharp singing, a stable octave-down performance, octave switching, on-time and deliberately early/late phrases, humming, wrong lyrics, silence, and varying recording conditions. For each, retain the stem quality, alignment, pitch plot, raw melody measures, onset timing measures, transcript/alignment, and a human judgment of all three components.
-
-Only after this set exists should the project decide:
-
-- how melody, lyric, and tempo components are weighted into 100 points;
-- thresholds and penalties for missed notes, early/late timing, and unvoiced sections;
-- whether line-score variance affects the total and how;
-- real-time versus after-recording processing;
-- a package manager, UI/audio library, model versions, and data storage format.
-
-No framework, final model, or scoring formula has been selected in this README. Each should be proposed and approved before code is added.
+Only after validation should the project select component weights, point mappings, timing tolerances, missed-note penalties, real-time processing, and storage/UI choices.
