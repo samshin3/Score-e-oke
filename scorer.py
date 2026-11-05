@@ -2,6 +2,8 @@ import librosa
 import numpy as np
 from numpy.typing import ArrayLike
 from scipy.signal import correlate, correlation_lags
+import string
+from difflib import SequenceMatcher
 
 BASE_MIN = 65.4
 BASE_MAX = 1046.5
@@ -9,6 +11,25 @@ VOICED_THRESHOLD = 0.35
 ALIGNMENT_SR = 22_050
 ALIGNMENT_HOP_LENGTH = 512
 MAX_DELAY_SECONDS = 10
+
+def _format_transcript(transcript: str) -> list[str]:
+    # reformat to ascii and remove punctuation
+    homoglyphs = {
+        'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 
+        'у': 'y', 'х': 'x', 'і': 'i', 'ј': 'j', 'ѕ': 's',
+        'А': 'A', 'Е': 'E', 'О': 'O', 'Р': 'P', 'С': 'C',
+        'Т': 'T', 'У': 'Y', 'Х': 'X'
+    }
+    homoglyph_table = str.maketrans(homoglyphs)
+    extra_chars = "—–“”‘’…" 
+    translator = str.maketrans('', '', string.punctuation + extra_chars)
+    cleared_transcript = transcript.translate(translator)
+    cleared_transcript = cleared_transcript.translate(homoglyph_table)
+
+    # Standardize capitalization, whitespace and split into list, removing any empty strings
+    transcript_list = cleared_transcript.replace('\n', ' ').lower().strip().split(' ')
+    transcript_list = list(filter(lambda x: x != "", transcript_list))
+    return transcript_list
 
 def _normalized_onset_envelope(y: np.ndarray, sr: int | float) -> np.ndarray:
     """Return a zero-mean, unit-variance onset-strength envelope for audio.
@@ -142,7 +163,7 @@ def score_tempo(
         ref_y: np.ndarray,
         ref_sr: int | float,
         match_threshold: float = 0.2
-        ) -> tuple[list[tuple[float, float]], list, list]:
+        ) -> tuple[list[float], list, list]:
     """Detect and pair chronological singer and reference onset timestamps.
 
     Args:
@@ -195,53 +216,61 @@ def score_tempo(
 
     singer_extra.extend(singer_onsets[s_index:])
     missed_ref.extend(ref_onsets[r_index:])
+    matched_results = np.array(list(map(lambda x: x[0] - x[1], matched)))
 
-    return matched, singer_extra, missed_ref
+    return matched_results, singer_extra, missed_ref
+
+def score_lyrics(actual_lyrics: str, singer_transcript: str) -> np.float64:
+
+    # standardize lyrics and transcript
+    lyrics_sec = _format_transcript(actual_lyrics)
+    transcript_sec = _format_transcript(singer_transcript)
+
+    seq = SequenceMatcher(None, lyrics_sec, transcript_sec, autojunk=False)
+    ratios = []
+
+    for op, i1, i2, j1, j2 in seq.get_opcodes():
+        if op == "insert":
+            continue
+        line1 = lyrics_sec[i1:i2]
+        line2 = transcript_sec[j1:j2]
+        subseq = SequenceMatcher(None, line1, line2, autojunk=False)
+
+        # Sang the correct lyrics or missed a few words.
+        if op == "equal" or op == "delete":
+            ratios.append(subseq.ratio())
+        # Get ratio for each word in the list
+        elif op == "replace":
+            for i in range(min(len(line1), len(line2))):
+                subratio = []
+                subsubseq = SequenceMatcher(None, line1[i], line2[i], autojunk=False)
+                subratio.append(subsubseq.ratio())
+                ratios.append(np.array(subratio).mean())
+
+    return np.array(ratios).mean()
 
 if __name__ == "__main__":
-    import argparse
-    import matplotlib.pyplot as plt
+    import json
+    import librosa
+    REF_PATH = "separated/htdemucs/Sample Song/vocals.wav"
+    SINGER_PATH = "separated/htdemucs/Sample singalong/vocals.wav"
 
-    parser = argparse.ArgumentParser(
-        description="Extract and plot a vocal MIDI pitch contour with pYIN."
-    )
-    parser.add_argument(
-        "file",
-        help="Reference audio path, readable by librosa",
-    )
-    parser.add_argument(
-        "comparison_file",
-        nargs="?",
-        help="Optional singer audio path; it is time-adjusted to the reference",
-    )
-    args = parser.parse_args()
-    ref_y, ref_sr = librosa.load(args.file)
+    singer_y, singer_sr = librosa.load(SINGER_PATH)
+    ref_y, ref_sr = librosa.load(REF_PATH)
 
-    midi, times = midify(ref_y, ref_sr)
-    plt.figure(figsize=(16, 5))
-    plt.scatter(times, midi, s=2, label="Reference")
+    with open("lrclib-sample.json", 'r') as file:
+        lyrics = json.load(file)
+    with open("test.json", 'r') as file:
+        singer_transcript = json.load(file)
 
-    if args.comparison_file:
-        comp_y, comp_sr = librosa.load(args.comparison_file)
-        results, matched_times, key_adj = score_melody(
-            comp_y, comp_sr, ref_y, ref_sr
-        )
-        print(np.median(results))
-        print(f"Octave adjustment {key_adj}")
+    results, matched_times, key = score_melody(singer_y, singer_sr, ref_y, ref_sr)
+    matched_results, singer_extra, missed_ref = score_tempo(singer_y, singer_sr, ref_y, ref_sr)
 
-        comparison_midi, comparison_times = midify(comp_y, comp_sr)
-        delay_seconds = get_offset(comp_y, comp_sr, ref_y, ref_sr)
-        adjusted_comparison_times = comparison_times - delay_seconds
+    lyrics_score = score_lyrics(lyrics["plainLyrics"], singer_transcript["text"])
+    melody_score = 1 - abs(results.mean())
+    tempo_score = 1 - abs(matched_results.mean())
 
-        plt.scatter(
-            adjusted_comparison_times,
-            list(map(lambda x: x - key_adj, comparison_midi)),
-            s=2,
-            label=f"Comparison (adjusted by {delay_seconds:+.3f} s)",
-        )
-        print(f"Estimated comparison-file delay: {delay_seconds:+.3f} seconds")
-
-    plt.xlabel("Reference time (seconds)")
-    plt.ylabel("Pitch (MIDI note)")
-    plt.legend()
-    plt.show()
+    # hard coded weighted average
+    weighted_avg = (lyrics_score * 0.2) + (melody_score * 0.4) + (tempo_score * 0.4)
+    final_score = round(weighted_avg * 100, 2)
+    print(final_score)
