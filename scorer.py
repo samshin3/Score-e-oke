@@ -163,26 +163,29 @@ def score_tempo(
         ref_y: np.ndarray,
         ref_sr: int | float,
         match_threshold: float = 0.2
-        ) -> tuple[list[float], list, list]:
+        ) -> tuple[np.ndarray, list[float], list[float]]:
     """Detect and pair chronological singer and reference onset timestamps.
+
+    Estimates the global time lag between the singer and reference audio using
+    onset envelope cross-correlation, aligns the singer onsets, and matches
+    chronologically close onsets between the two tracks within a threshold.
 
     Args:
         singer_y: Singer audio time series.
         singer_sr: Sampling rate of ``singer_y``.
         ref_y: Reference audio time series.
         ref_sr: Sampling rate of ``ref_y``.
-        match_threshold: Maximum absolute time difference in seconds for a pair.
+        match_threshold: Maximum absolute time difference in seconds to consider
+            a singer onset and reference onset as paired. Defaults to 0.2.
 
     Returns:
-        A tuple of ``(matched, singer_extra, missed_ref)``:
-
-        - ``matched``: A list of ``(singer_onset, ref_onset)`` pairs, in that
-          order, whose timestamps are within ``match_threshold``.
-        - ``singer_extra``: A list of singer onsets that did not fit within
-          ``match_threshold`` of any reference onset; these are extra notes or
-          events detected in the singer recording.
-        - ``missed_ref``: A list of reference onsets that the singer did not
-          match with their singing.
+        A tuple of ``(matched_results, singer_extra, missed_ref)``:
+        - ``matched_results``: 1D numpy array of time deltas (in seconds)
+          calculated as ``(singer_onset - ref_onset)`` for each matched pair.
+        - ``singer_extra``: List of singer onset timestamps (in seconds) that
+          could not be paired with any reference onset (extra sung notes).
+        - ``missed_ref``: List of reference onset timestamps (in seconds) that
+          the singer missed or did not attack in time.
     """
 
     singer_onsets = librosa.onset.onset_detect(y=singer_y, sr=singer_sr, units='time')
@@ -221,6 +224,25 @@ def score_tempo(
     return matched_results, singer_extra, missed_ref
 
 def score_lyrics(actual_lyrics: str, singer_transcript: str) -> np.float64:
+    """Evaluate lyrical accuracy between ground-truth lyrics and a singer's transcript.
+
+    Both inputs are normalized by converting unicode homoglyphs, removing
+    punctuation, standardizing whitespace, and converting to lowercase word tokens.
+    SequenceMatcher opcodes are evaluated:
+    - ``insert``: Ignored (handles ad-libs, scatting, and vocal percussion).
+    - ``equal`` / ``delete``: Whole-block sequence similarity ratios are added.
+    - ``replace``: Character-level SequenceMatcher ratios are evaluated pairwise
+      across matched word positions to award partial credit for mispronunciations
+      or phonetic approximations.
+
+    Args:
+        actual_lyrics: Ground truth lyrics as a raw string.
+        singer_transcript: Transcribed speech/lyrics from the singer's performance.
+
+    Returns:
+        np.float64: Mean similarity score ranging from 0.0 (completely inaccurate)
+        to 1.0 (perfect match).
+    """
 
     # standardize lyrics and transcript
     lyrics_sec = _format_transcript(actual_lyrics)
