@@ -33,7 +33,7 @@ Hard coded bounds:
 - Bad: Everything else
 
 Calculation:
-`(\# Perfect + \# Okay * 0.6) / \# notes sung`
+`(# Perfect + # Okay * 0.6) / # notes sung`
 This gives the final score between 0 and 1.
 
 ## Lyrics
