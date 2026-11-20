@@ -173,7 +173,7 @@ def score_melody(
             results = adj_results
             key_adj = candidate
 
-    clipped_results = np.clip(results, MIN_MIDI, MAX_MIDI)
+    clipped_results = np.clip(results, MIN_MIDI, MAX_MIDI) # Redundancy to prevent numbers larger than MAX_MIDI
     individual_scores= np.array((MAX_MIDI - clipped_results)/MAX_MIDI)
 
     return individual_scores, results, adj_singer_times[matched], key_adj
