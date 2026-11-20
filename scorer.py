@@ -13,6 +13,17 @@ ALIGNMENT_HOP_LENGTH = 512
 MAX_DELAY_SECONDS = 10
 
 def _format_transcript(transcript: str) -> list[str]:
+    """Normalize a text transcript into a list of lowercase ASCII word tokens.
+
+    Replaces Cyrillic homoglyphs with ASCII equivalents, strips punctuation,
+    normalizes whitespace/newlines to spaces, and lowercases the text.
+
+    Args:
+        transcript: Raw lyrics or speech transcript string.
+
+    Returns:
+        List of non-empty lowercase word tokens.
+    """
     # reformat to ascii and remove punctuation
     homoglyphs = {
         'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 
@@ -111,7 +122,7 @@ def score_melody(
         ref_sr: int | float,
         threshold: float = 0.05,
         adjustment_candidates: list[int] = [-12, 12]
-    ) -> tuple[np.ndarray, np.ndarray, int]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Compare a singer's aligned pYIN MIDI pitches against a reference melody.
 
     Args:
@@ -123,11 +134,18 @@ def score_melody(
         adjustment_candidates: Candidate octave shifts in semitones to evaluate.
 
     Returns:
-        A tuple of ``(results, matched_times, key_adj)``:
-        - ``results``: Matched pitch differences in MIDI semitones after octave adjustment.
-        - ``matched_times``: Singer timestamps (in seconds) shifted into the reference timeline.
+        A tuple of ``(individual_scores, results, matched_times, key_adj)``:
+        - ``individual_scores``: 1D numpy array of normalized per-frame pitch
+          scores in ``[0.0, 1.0]``, computed by clipping ``results`` to
+          ``[0, 6]`` semitones and scaling via ``(6 - clipped_results) / 6``.
+        - ``results``: 1D numpy array of matched pitch differences in MIDI
+          semitones after octave adjustment.
+        - ``matched_times``: 1D numpy array of singer timestamps (in seconds)
+          shifted into the reference timeline for matched frames.
         - ``key_adj``: Selected octave adjustment in semitones.
     """
+    MIN_MIDI = 0
+    MAX_MIDI = 6
     ref_midi, ref_times = midify(ref_y, ref_sr)
     singer_midi, singer_times = midify(singer_y, singer_sr)
     adj_singer_times = singer_times - get_offset(
@@ -155,15 +173,19 @@ def score_melody(
             results = adj_results
             key_adj = candidate
 
-    return results, adj_singer_times[matched], key_adj
+    clipped_results = np.clip(results, MIN_MIDI, MAX_MIDI)
+    individual_scores= np.array((MAX_MIDI - clipped_results)/MAX_MIDI)
+
+    return individual_scores, results, adj_singer_times[matched], key_adj
 
 def score_tempo(
         singer_y: np.ndarray,
         singer_sr: int | float,
         ref_y: np.ndarray,
         ref_sr: int | float,
-        match_threshold: float = 0.2
-        ) -> tuple[np.ndarray, list[float], list[float]]:
+        match_threshold: float = 0.2,
+        tempo_thresholds: tuple[float, float] = (0.08, 0.15)
+        ) -> tuple[list[int], np.ndarray, list[float], list[float]]:
     """Detect and pair chronological singer and reference onset timestamps.
 
     Estimates the global time lag between the singer and reference audio using
@@ -177,9 +199,15 @@ def score_tempo(
         ref_sr: Sampling rate of ``ref_y``.
         match_threshold: Maximum absolute time difference in seconds to consider
             a singer onset and reference onset as paired. Defaults to 0.2.
+        tempo_thresholds: Tuple of ``(perfect_threshold, good_threshold)`` in
+            seconds used to bucket absolute matched onset deltas into
+            ``[perfect, good, bad]`` counts. Defaults to ``(0.08, 0.15)``.
 
     Returns:
-        A tuple of ``(matched_results, singer_extra, missed_ref)``:
+        A tuple of ``(results, matched_results, singer_extra, missed_ref)``:
+        - ``results``: List of 3 integers ``[perfect, good, bad]`` counting
+          matched onsets with ``abs(delta) < tempo_thresholds[0]`` (perfect),
+          ``< tempo_thresholds[1]`` (good), and ``>= tempo_thresholds[1]`` (bad).
         - ``matched_results``: 1D numpy array of time deltas (in seconds)
           calculated as ``(singer_onset - ref_onset)`` for each matched pair.
         - ``singer_extra``: List of singer onset timestamps (in seconds) that
@@ -221,7 +249,16 @@ def score_tempo(
     missed_ref.extend(ref_onsets[r_index:])
     matched_results = np.array(list(map(lambda x: x[0] - x[1], matched)))
 
-    return matched_results, singer_extra, missed_ref
+    results = [0, 0, 0]
+    for result in abs(matched_results):
+        if result < tempo_thresholds[0]:
+            results[0] += 1
+        elif result < tempo_thresholds[1]:
+            results[1] += 1
+        else:
+            results[2] += 1
+
+    return results, matched_results, singer_extra, missed_ref
 
 def score_lyrics(actual_lyrics: str, singer_transcript: str) -> np.float64:
     """Evaluate lyrical accuracy between ground-truth lyrics and a singer's transcript.
@@ -285,14 +322,17 @@ if __name__ == "__main__":
     with open("test.json", 'r') as file:
         singer_transcript = json.load(file)
 
-    results, matched_times, key = score_melody(singer_y, singer_sr, ref_y, ref_sr)
-    matched_results, singer_extra, missed_ref = score_tempo(singer_y, singer_sr, ref_y, ref_sr)
-
+    melody_score, results, matched_times, key = score_melody(singer_y, singer_sr, ref_y, ref_sr)
+    tempo_score, matched_results, singer_extra, missed_ref = score_tempo(singer_y, singer_sr, ref_y, ref_sr)
     lyrics_score = score_lyrics(lyrics["plainLyrics"], singer_transcript["text"])
-    melody_score = 1 - abs(results.mean())
-    tempo_score = 1 - abs(matched_results.mean())
+
+    print(f"raw tempo: {tempo_score}")
+    tempo_score = (tempo_score[0] + tempo_score[1] * 0.6) / len(matched_results)
 
     # hard coded weighted average
-    weighted_avg = (lyrics_score * 0.2) + (melody_score * 0.4) + (tempo_score * 0.4)
+    weighted_avg = (lyrics_score * 0.2) + (melody_score.mean() * 0.4) + (tempo_score * 0.4)
     final_score = round(weighted_avg * 100, 2)
-    print(final_score)
+    print(f"lyrics: {lyrics_score}")
+    print(f"melody: {melody_score.mean()}")
+    print(f"tempo: {tempo_score}")
+    print(f"weighted score: {final_score}")
