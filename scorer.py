@@ -1,6 +1,5 @@
 import librosa
 import numpy as np
-from numpy.typing import ArrayLike
 from scipy.signal import correlate, correlation_lags
 import string
 from difflib import SequenceMatcher
@@ -77,15 +76,28 @@ def get_offset(
     Returns:
         Estimated delay in seconds of the singer recording relative to the reference.
     """
-    singer = _normalized_onset_envelope(singer_y, singer_sr)
-    reference = _normalized_onset_envelope(ref_y, ref_sr)
+    singer_aligned = (
+        librosa.resample(singer_y, orig_sr=singer_sr, target_sr=ALIGNMENT_SR)
+        if singer_sr != ALIGNMENT_SR
+        else singer_y
+    )
+    ref_aligned = (
+        librosa.resample(ref_y, orig_sr=ref_sr, target_sr=ALIGNMENT_SR)
+        if ref_sr != ALIGNMENT_SR
+        else ref_y
+    )
+
+    singer = _normalized_onset_envelope(singer_aligned, ALIGNMENT_SR)
+    reference = _normalized_onset_envelope(ref_aligned, ALIGNMENT_SR)
+    if len(singer) == 0 or len(reference) == 0:
+        return 0.0
 
     correlation = correlate(singer, reference, mode="full")
     lags = correlation_lags(len(singer), len(reference), mode="full")
     max_lag_frames = int(MAX_DELAY_SECONDS * ALIGNMENT_SR / ALIGNMENT_HOP_LENGTH)
     plausible = np.abs(lags) <= max_lag_frames
     best_lag = lags[plausible][np.argmax(correlation[plausible])]
-    delay_seconds = best_lag * ALIGNMENT_HOP_LENGTH / ALIGNMENT_SR
+    delay_seconds = float(best_lag * ALIGNMENT_HOP_LENGTH / ALIGNMENT_SR)
     return delay_seconds
 
 def midify(y: np.ndarray, sr: int | float) -> tuple[np.ndarray, np.ndarray]:
@@ -121,7 +133,7 @@ def score_melody(
         ref_y: np.ndarray,
         ref_sr: int | float,
         threshold: float = 0.05,
-        adjustment_candidates: list[int] = [-12, 12]
+        adjustment_candidates: tuple[int, ...] = (-12, 12)
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Compare a singer's aligned pYIN MIDI pitches against a reference melody.
 
@@ -136,9 +148,9 @@ def score_melody(
     Returns:
         A tuple of ``(individual_scores, results, matched_times, key_adj)``:
         - ``individual_scores``: 1D numpy array of normalized per-frame pitch
-          scores in ``[0.0, 1.0]``, computed by clipping ``results`` to
-          ``[0, 6]`` semitones and scaling via ``(6 - clipped_results) / 6``.
-        - ``results``: 1D numpy array of matched pitch differences in MIDI
+          scores in ``[0.0, 1.0]``, computed by clipping ``abs(results)`` to
+          ``[0, 6]`` semitones and scaling via ``(6 - clipped_error) / 6``.
+        - ``results``: 1D numpy array of signed matched pitch differences in MIDI
           semitones after octave adjustment.
         - ``matched_times``: 1D numpy array of singer timestamps (in seconds)
           shifted into the reference timeline for matched frames.
@@ -148,6 +160,10 @@ def score_melody(
     MAX_MIDI = 6
     ref_midi, ref_times = midify(ref_y, ref_sr)
     singer_midi, singer_times = midify(singer_y, singer_sr)
+    if len(ref_times) == 0 or len(singer_times) == 0:
+        empty = np.array([], dtype=float)
+        return empty, empty, empty, 0
+
     adj_singer_times = singer_times - get_offset(
         singer_y, singer_sr, ref_y, ref_sr
     )
@@ -162,19 +178,25 @@ def score_melody(
     )
 
     matched = np.abs(ref_times[indices] - adj_singer_times) < threshold
-    results = ref_midi[indices][matched] - singer_midi[matched]
+    base_results = ref_midi[indices][matched] - singer_midi[matched]
+    if len(base_results) == 0:
+        empty = np.array([], dtype=float)
+        return empty, empty, empty, 0
 
-    # Return the octave-adjusted results
+    # Evaluate each octave shift candidate against the unshifted pitch deltas
+    results = base_results
+    best_median = float(np.abs(np.median(base_results)))
     key_adj = 0
     for candidate in adjustment_candidates:
-        vf = np.vectorize(lambda x: x + candidate)
-        adj_results = vf(results)
-        if np.abs(np.median(adj_results)) <= np.abs(np.median(results)):
+        adj_results = base_results + candidate
+        candidate_median = float(np.abs(np.median(adj_results)))
+        if candidate_median < best_median:
             results = adj_results
+            best_median = candidate_median
             key_adj = candidate
 
-    clipped_results = np.clip(results, MIN_MIDI, MAX_MIDI) # Redundancy to prevent numbers larger than MAX_MIDI
-    individual_scores= np.array((MAX_MIDI - clipped_results)/MAX_MIDI)
+    clipped_errors = np.clip(np.abs(results), MIN_MIDI, MAX_MIDI)
+    individual_scores = (MAX_MIDI - clipped_errors) / MAX_MIDI
 
     return individual_scores, results, adj_singer_times[matched], key_adj
 
@@ -301,19 +323,21 @@ def score_lyrics(actual_lyrics: str, singer_transcript: str) -> np.float64:
         # Get ratio for each word in the list
         elif op == "replace":
             for i in range(min(len(line1), len(line2))):
-                subratio = []
                 subsubseq = SequenceMatcher(None, line1[i], line2[i], autojunk=False)
-                subratio.append(subsubseq.ratio())
-                ratios.append(np.array(subratio).mean())
+                ratios.append(subsubseq.ratio())
 
-    return np.array(ratios).mean()
+    if not ratios:
+        return np.float64(0.0)
+
+    return np.float64(np.mean(ratios))
 
 if __name__ == "__main__":
     import json
-    import librosa
+    import time
     REF_PATH = "separated/htdemucs/Sample Song/vocals.wav"
     SINGER_PATH = "separated/htdemucs/Sample singalong/vocals.wav"
 
+    start_time = time.time()
     singer_y, singer_sr = librosa.load(SINGER_PATH)
     ref_y, ref_sr = librosa.load(REF_PATH)
 
@@ -323,16 +347,22 @@ if __name__ == "__main__":
         singer_transcript = json.load(file)
 
     melody_score, results, matched_times, key = score_melody(singer_y, singer_sr, ref_y, ref_sr)
-    tempo_score, matched_results, singer_extra, missed_ref = score_tempo(singer_y, singer_sr, ref_y, ref_sr)
+    tempo_counts, matched_results, singer_extra, missed_ref = score_tempo(singer_y, singer_sr, ref_y, ref_sr)
     lyrics_score = score_lyrics(lyrics["plainLyrics"], singer_transcript["text"])
 
-    print(f"raw tempo: {tempo_score}")
-    tempo_score = (tempo_score[0] + tempo_score[1] * 0.6) / len(matched_results)
+    print(f"raw tempo: {tempo_counts}")
+    tempo_score = (
+        (tempo_counts[0] + tempo_counts[1] * 0.6) / len(matched_results)
+        if len(matched_results) > 0
+        else 0.0
+    )
+    melody_mean = float(melody_score.mean()) if len(melody_score) > 0 else 0.0
 
     # hard coded weighted average
-    weighted_avg = (lyrics_score * 0.2) + (melody_score.mean() * 0.4) + (tempo_score * 0.4)
+    weighted_avg = (lyrics_score * 0.2) + (melody_mean * 0.4) + (tempo_score * 0.4)
     final_score = round(weighted_avg * 100, 2)
     print(f"lyrics: {lyrics_score}")
-    print(f"melody: {melody_score.mean()}")
+    print(f"melody: {melody_mean}")
     print(f"tempo: {tempo_score}")
     print(f"weighted score: {final_score}")
+    print(f"run time: {time.time() - start_time}")

@@ -1,46 +1,51 @@
 # Score V1
 
-The main scoring algorithms can be found inside of `scorer.py`. The current iteration of the score is restricted to English songs, and does not capture nuanced singing such as verbrato or melodic purcussion (scat, humming, yodelling, etc). The scoring system can be broken down into three main components:
+The main scoring algorithms live in `scorer.py`. The current iteration is designed for English songs and does not explicitly model nuanced vocal techniques such as vibrato or melodic percussion (scatting, humming, yodeling, etc.). The scoring system is broken down into three main components:
 
-- Melody -> Does the melody match the original song?
-- Tempo -> Is the singing done on time?
-- Lyrics -> Are the correct words being sung?
-
-## Final score calculation
-Each of the three aspects are assigned a fixed weight, 
+- **Melody** — Does the sung pitch follow the original song?
+- **Tempo** — Are vocal events delivered on time?
+- **Lyrics** — Are the correct words being sung?
 
 ## Pre-processing
-Both the reference and the singer's audio are parsed through `demucs` to isolate the vocals. These audio files are then loaded and further processed using `librosa`.
+Both the reference song and the singer's recording are passed through `demucs` (`htdemucs`) to isolate vocals. The isolated vocal tracks are loaded with `librosa` and time-aligned using normalized onset-strength envelope cross-correlation (`get_offset`), which estimates constant recording/playback delay within `±10 s`.
 
 ### Octave alignment
-A preliminary median is determined from the list of differences to determine if an octave alignment is required. This is to account for various vocal ranges of singers, and it prevents penalization for not singing the song at the same octave as the reference. Note this is different to singing at a different key, which is still something that will be penalized.
+Before scoring pitch error, `score_melody` evaluates candidate octave shifts (`-12`, `0`, `+12` semitones) against the unshifted pitch deltas and selects the shift that minimizes the absolute median difference. This accounts for differences in vocal range across singers so singing an octave higher or lower is not penalized, while singing off-key still is.
 
 ## Melody
-`librosa` obtains the fundamental frequencies from the audio files and then converts them from frequencies to MIDI. If you passed this MIDI through to music software such as GarageBand, you will find that the tune lines up well with the melody.
+`librosa.pyin` extracts fundamental frequencies ($F_0$) across the human vocal range (`65.4 Hz`–`1046.5 Hz`), filters for confident voiced frames (`voiced_prob > 0.35`), and converts them to fractional MIDI values. Passing these MIDI values into a DAW such as GarageBand confirms that the extracted contour lines up closely with the reference melody.
 
-Once an offset is applied to this, each frequency in the singer list is matched with a frequency in the reference using a time frame. Any extra frequencies that are not matched with each other are then discarded. The differences are then collected for each value.
+After shifting singer timestamps by the estimated offset, each singer frame is paired with its nearest reference frame within `±50 ms`, and unmatched frames are discarded. Each matched frame's absolute MIDI pitch error is clipped to `[0, 6]` semitones (half an octave, since octave shifts are already normalized) and converted to a per-frame score:
 
-Each key's score is calculated as it's own percentage:
-`(6 - melodic_diff)/6`
-The magic "6" is there because an octave offset (12 tones) is already done, so each key should only differ by at most 6 tones.
-The mean of all these individual ratios is then used to give the final melodic score.
+```text
+(6 - clip(abs(melodic_diff), 0, 6)) / 6
+```
+
+The mean across all matched frames gives the final melody score in `[0.0, 1.0]`.
 
 ## Tempo
-Taking inspiration from OSU! and other simliar rhythm games, tempo is split up into 3 categories: Perfect, good and bad. Each come with their own thresholds for which notes sung fall into which category.
-Hard coded bounds:
-- Perfect: ±80ms
-- Okay: ±150ms
-- Bad: Everything else
+Taking inspiration from *osu!* and similar rhythm games, matched vocal onsets (`±200 ms` pairing window) are grouped into three timing tiers based on absolute delta:
+
+- **Perfect:** `< 80 ms` (weight `1.0`)
+- **Good / Okay:** `80 ms – 150 ms` (weight `0.6`)
+- **Bad:** `>= 150 ms` (weight `0.0`)
 
 Calculation:
-`(# Perfect + # Okay * 0.6) / # notes sung`
-This gives the final score between 0 and 1.
+```text
+(# Perfect + # Good * 0.6) / # matched onsets
+```
+This produces a tempo accuracy score between `0.0` and `1.0`.
 
 ## Lyrics
-Lyrics are simply calculated as what percentage of words were sung correctly, with some finer grain analysis on words that are not an exact match. For example "start" and "star" sound similar enough to warrant part marks, which is handled by `SequenceMatcher.ratio()`
+Both the ground-truth lyrics and the singer's ASR transcript are sanitized (removing punctuation, normalizing whitespace/casing, and converting Unicode/Cyrillic homoglyphs to ASCII). `difflib.SequenceMatcher` opcodes are then evaluated:
 
-## Final breakdown
-The final score is given as a weighted average of these three categories:
-- Lyrics: 20%
-- Melody: 40%
-- Tempo: 40%
+- `insert` blocks are ignored so ad-libs and vocal percussion do not penalize the singer.
+- `equal` and `delete` blocks are scored at the word-sequence level.
+- `replace` blocks are scored pairwise at the character level via `SequenceMatcher.ratio()`, granting partial credit for close pronunciations or ASR approximations (e.g., `"start"` vs. `"stars"`).
+
+## Final score calculation
+The final `/100` score is a weighted average of the three components:
+
+- **Melody:** 40%
+- **Tempo:** 40%
+- **Lyrics:** 20%
