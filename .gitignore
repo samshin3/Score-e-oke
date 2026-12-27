@@ -23,6 +23,7 @@ htmlcov/
 # Local source audio, recordings, separated stems, and generated MIDI
 mp3_files/
 separated/
+whisper_benchmarks
 *.aac
 *.aif
 *.aiff
